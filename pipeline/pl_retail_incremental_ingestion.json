@@ -1,0 +1,671 @@
+{
+	"name": "pl_retail_incremental_ingestion",
+	"properties": {
+		"activities": [
+			{
+				"name": "LKP_Get_Config",
+				"type": "Lookup",
+				"dependsOn": [],
+				"policy": {
+					"timeout": "0.12:00:00",
+					"retry": 0,
+					"retryIntervalInSeconds": 30,
+					"secureOutput": false,
+					"secureInput": false
+				},
+				"userProperties": [],
+				"typeProperties": {
+					"source": {
+						"type": "AzureSqlSource",
+						"sqlReaderQuery": {
+							"value": "SELECT\n    table_name,\n    load_type,\n    watermark_column,\n    primary_keys,\n    landing_folder,\n    has_soft_delete,\n    load_order\nFROM dbo.source_config\nWHERE is_active = 1\nORDER BY load_order, table_name;",
+							"type": "Expression"
+						},
+						"queryTimeout": "02:00:00",
+						"partitionOption": "None"
+					},
+					"dataset": {
+						"referenceName": "Sourcedataset",
+						"type": "DatasetReference"
+					},
+					"firstRowOnly": false
+				}
+			},
+			{
+				"name": "FE_Process_Tables",
+				"type": "ForEach",
+				"dependsOn": [
+					{
+						"activity": "LKP_Get_Config",
+						"dependencyConditions": [
+							"Succeeded"
+						]
+					}
+				],
+				"userProperties": [],
+				"typeProperties": {
+					"items": {
+						"value": "@activity('LKP_Get_Config').output.value",
+						"type": "Expression"
+					},
+					"isSequential": true,
+					"activities": [
+						{
+							"name": "LKP_Get_Watermark",
+							"type": "Lookup",
+							"dependsOn": [
+								{
+									"activity": "SP_Audit_Start",
+									"dependencyConditions": [
+										"Succeeded"
+									]
+								}
+							],
+							"policy": {
+								"timeout": "0.12:00:00",
+								"retry": 0,
+								"retryIntervalInSeconds": 30,
+								"secureOutput": false,
+								"secureInput": false
+							},
+							"userProperties": [],
+							"typeProperties": {
+								"source": {
+									"type": "AzureSqlSource",
+									"sqlReaderQuery": {
+										"value": "SELECT\n    watermark_value\nFROM dbo.watermark_table\nWHERE table_name = '@{item().table_name}';",
+										"type": "Expression"
+									},
+									"queryTimeout": "02:00:00",
+									"partitionOption": "None"
+								},
+								"dataset": {
+									"referenceName": "Sourcedataset",
+									"type": "DatasetReference"
+								}
+							}
+						},
+						{
+							"name": "LKP_Get_New_Data",
+							"type": "Lookup",
+							"dependsOn": [
+								{
+									"activity": "LKP_Get_Watermark",
+									"dependencyConditions": [
+										"Succeeded"
+									]
+								}
+							],
+							"policy": {
+								"timeout": "0.12:00:00",
+								"retry": 0,
+								"retryIntervalInSeconds": 30,
+								"secureOutput": false,
+								"secureInput": false
+							},
+							"userProperties": [],
+							"typeProperties": {
+								"source": {
+									"type": "AzureSqlSource",
+									"sqlReaderQuery": {
+										"value": "@if(\n    equals(item().load_type, 'INCREMENTAL'),\n    concat(\n        'SELECT COUNT_BIG(1) AS new_row_count, ',\n        'MAX(', item().watermark_column, ') AS new_watermark ',\n        'FROM dbo.[', item().table_name, '] ',\n        'WHERE ', item().watermark_column,\n        ' > CONVERT(DATETIME2(7), ''',\n        replace(\n            string(activity('LKP_Get_Watermark').output.firstRow.watermark_value),\n            'Z',\n            ''\n        ),\n        ''', 126)'\n    ),\n    concat(\n        'SELECT COUNT_BIG(1) AS new_row_count, ',\n        'CAST(SYSUTCDATETIME() AS DATETIME2(7)) AS new_watermark ',\n        'FROM dbo.[', item().table_name, ']'\n    )\n)",
+										"type": "Expression"
+									},
+									"queryTimeout": "02:00:00",
+									"partitionOption": "None"
+								},
+								"dataset": {
+									"referenceName": "Sourcedataset",
+									"type": "DatasetReference"
+								},
+								"firstRowOnly": true
+							}
+						},
+						{
+							"name": "IF_New_Data_Available",
+							"type": "IfCondition",
+							"dependsOn": [
+								{
+									"activity": "LKP_Get_New_Data",
+									"dependencyConditions": [
+										"Succeeded"
+									]
+								}
+							],
+							"userProperties": [],
+							"typeProperties": {
+								"expression": {
+									"value": "@greater(\n    activity('LKP_Get_New_Data').output.firstRow.new_row_count,\n    0\n)",
+									"type": "Expression"
+								},
+								"ifFalseActivities": [
+									{
+										"name": "SP_Audit_NoData",
+										"type": "SqlServerStoredProcedure",
+										"dependsOn": [],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"storedProcedureName": "[dbo].[usp_log_pipeline_run]",
+											"storedProcedureParameters": {
+												"error_message": {
+													"value": null,
+													"type": "String"
+												},
+												"load_type": {
+													"value": {
+														"value": "@item().load_type",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"pipeline_name": {
+													"value": {
+														"value": "pl_retail_incremental_ingestion",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"pipeline_run_id": {
+													"value": {
+														"value": "@pipeline().RunId",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"rows_copied": {
+													"value": "0",
+													"type": "Int32"
+												},
+												"rows_read": {
+													"value": "0",
+													"type": "Int32"
+												},
+												"status": {
+													"value": {
+														"value": "@trim('SKIPPED')",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"table_name": {
+													"value": {
+														"value": "@item().table_name",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"watermark_from": {
+													"value": {
+														"value": "@string(activity('LKP_Get_Watermark').output.firstRow.watermark_value)",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"watermark_to": {
+													"value": null,
+													"type": "String"
+												}
+											}
+										},
+										"linkedServiceName": {
+											"referenceName": "AzureSqlDatabase1",
+											"type": "LinkedServiceReference"
+										}
+									}
+								],
+								"ifTrueActivities": [
+									{
+										"name": "CPY_SQL_To_ADLS",
+										"type": "Copy",
+										"dependsOn": [],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"source": {
+												"type": "AzureSqlSource",
+												"sqlReaderQuery": {
+													"value": "@if(\n    equals(item().load_type, 'INCREMENTAL'),\n    concat(\n        'SELECT * FROM dbo.[', item().table_name, '] ',\n        'WHERE ', item().watermark_column,\n        ' > CONVERT(DATETIME2(7), ''',\n        replace(\n            string(activity('LKP_Get_Watermark').output.firstRow.watermark_value),\n            'Z',\n            ''\n        ),\n        ''', 126)',\n        ' AND ', item().watermark_column,\n        ' <= CONVERT(DATETIME2(7), ''',\n        replace(\n            string(activity('LKP_Get_New_Data').output.firstRow.new_watermark),\n            'Z',\n            ''\n        ),\n        ''', 126)'\n    ),\n    concat(\n        'SELECT * FROM dbo.[', item().table_name, ']'\n    )\n)\n",
+													"type": "Expression"
+												},
+												"queryTimeout": "02:00:00",
+												"partitionOption": "None"
+											},
+											"sink": {
+												"type": "ParquetSink",
+												"storeSettings": {
+													"type": "AzureBlobFSWriteSettings"
+												},
+												"formatSettings": {
+													"type": "ParquetWriteSettings"
+												}
+											},
+											"enableStaging": false,
+											"translator": {
+												"type": "TabularTranslator",
+												"typeConversion": true,
+												"typeConversionSettings": {
+													"allowDataTruncation": true,
+													"treatBooleanAsNumber": false
+												}
+											}
+										},
+										"inputs": [
+											{
+												"referenceName": "Sourcedataset",
+												"type": "DatasetReference"
+											}
+										],
+										"outputs": [
+											{
+												"referenceName": "sinkdataset1",
+												"type": "DatasetReference",
+												"parameters": {
+													"pFolderName": {
+														"value": "@concat(\n    'retail/',\n    item().landing_folder,\n    '/',\n    formatDateTime(utcNow(),'yyyy/MM/dd'),\n    '/',\n    pipeline().RunId\n)",
+														"type": "Expression"
+													}
+												}
+											}
+										]
+									},
+									{
+										"name": "SP_Update_Watermark_New",
+										"type": "SqlServerStoredProcedure",
+										"dependsOn": [
+											{
+												"activity": "CPY_SQL_To_ADLS",
+												"dependencyConditions": [
+													"Succeeded"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"storedProcedureName": "[dbo].[usp_update_watermark]",
+											"storedProcedureParameters": {
+												"new_wm": {
+													"value": {
+														"value": "@activity('LKP_Get_New_Data').output.firstRow.new_watermark",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"table_name": {
+													"value": {
+														"value": "@item().table_name",
+														"type": "Expression"
+													},
+													"type": "String"
+												}
+											}
+										},
+										"linkedServiceName": {
+											"referenceName": "AzureSqlDatabase1",
+											"type": "LinkedServiceReference"
+										}
+									},
+									{
+										"name": "SP_Audit_Success",
+										"type": "SqlServerStoredProcedure",
+										"dependsOn": [
+											{
+												"activity": "SP_Update_Watermark_New",
+												"dependencyConditions": [
+													"Succeeded"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"storedProcedureName": "[dbo].[usp_log_pipeline_run]",
+											"storedProcedureParameters": {
+												"error_message": {
+													"value": null,
+													"type": "String"
+												},
+												"load_type": {
+													"value": {
+														"value": "@item().load_type",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"pipeline_name": {
+													"value": {
+														"value": "pl_retail_incremental_ingestion",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"pipeline_run_id": {
+													"value": {
+														"value": "@pipeline().RunId",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"rows_copied": {
+													"value": {
+														"value": "@activity('CPY_SQL_To_ADLS').output.rowsCopied",
+														"type": "Expression"
+													},
+													"type": "Int32"
+												},
+												"rows_read": {
+													"value": {
+														"value": "@activity('CPY_SQL_To_ADLS').output.rowsRead",
+														"type": "Expression"
+													},
+													"type": "Int32"
+												},
+												"status": {
+													"value": {
+														"value": "SUCCESS",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"table_name": {
+													"value": {
+														"value": "@item().table_name",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"watermark_from": {
+													"value": {
+														"value": "@string(activity('LKP_Get_Watermark').output.firstRow.watermark_value)",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"watermark_to": {
+													"value": {
+														"value": "@string(activity('LKP_Get_New_Data').output.firstRow.new_watermark)",
+														"type": "Expression"
+													},
+													"type": "String"
+												}
+											}
+										},
+										"linkedServiceName": {
+											"referenceName": "AzureSqlDatabase1",
+											"type": "LinkedServiceReference"
+										}
+									},
+									{
+										"name": "SP_Audit_Failed",
+										"type": "SqlServerStoredProcedure",
+										"dependsOn": [
+											{
+												"activity": "CPY_SQL_To_ADLS",
+												"dependencyConditions": [
+													"Failed"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"storedProcedureName": "[dbo].[usp_log_pipeline_run]",
+											"storedProcedureParameters": {
+												"error_message": {
+													"value": {
+														"value": "@activity('CPY_SQL_To_ADLS').error.message",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"load_type": {
+													"value": {
+														"value": "@item().load_type",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"pipeline_name": {
+													"value": {
+														"value": "pl_retail_incremental_ingestion",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"pipeline_run_id": {
+													"value": {
+														"value": "@pipeline().RunId",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"rows_copied": {
+													"value": null,
+													"type": "Int32"
+												},
+												"rows_read": {
+													"value": null,
+													"type": "Int32"
+												},
+												"status": {
+													"value": {
+														"value": "FAILED",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"table_name": {
+													"value": {
+														"value": "@item().table_name",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"watermark_from": {
+													"value": {
+														"value": "@string(activity('LKP_Get_Watermark').output.firstRow.watermark_value)",
+														"type": "Expression"
+													},
+													"type": "String"
+												},
+												"watermark_to": {
+													"value": {
+														"value": "@string(activity('LKP_Get_New_Data').output.firstRow.new_watermark)",
+														"type": "Expression"
+													},
+													"type": "String"
+												}
+											}
+										},
+										"linkedServiceName": {
+											"referenceName": "AzureSqlDatabase1",
+											"type": "LinkedServiceReference"
+										}
+									},
+									{
+										"name": "DEL_Cleanup_Failed_Load",
+										"type": "Delete",
+										"dependsOn": [
+											{
+												"activity": "SP_Audit_Failed",
+												"dependencyConditions": [
+													"Completed"
+												]
+											}
+										],
+										"policy": {
+											"timeout": "0.12:00:00",
+											"retry": 0,
+											"retryIntervalInSeconds": 30,
+											"secureOutput": false,
+											"secureInput": false
+										},
+										"userProperties": [],
+										"typeProperties": {
+											"dataset": {
+												"referenceName": "sinkdataset1",
+												"type": "DatasetReference",
+												"parameters": {
+													"pFolderName": {
+														"value": "@concat(\n    item().landing_folder,\n    '/',\n    pipeline().RunId\n)",
+														"type": "Expression"
+													}
+												}
+											},
+											"logStorageSettings": {
+												"linkedServiceName": {
+													"referenceName": "Sinkadls",
+													"type": "LinkedServiceReference"
+												}
+											},
+											"enableLogging": true,
+											"storeSettings": {
+												"type": "AzureBlobFSReadSettings",
+												"recursive": true,
+												"enablePartitionDiscovery": false
+											}
+										}
+									},
+									{
+										"name": "FAIL_Stop_Pipeline",
+										"type": "Fail",
+										"dependsOn": [
+											{
+												"activity": "DEL_Cleanup_Failed_Load",
+												"dependencyConditions": [
+													"Completed"
+												]
+											}
+										],
+										"userProperties": [],
+										"typeProperties": {
+											"message": {
+												"value": "Copy activity failed. Check SP_Audit_Failed and ADF Monitor for details.",
+												"type": "Expression"
+											},
+											"errorCode": {
+												"value": "COPY_FAILED",
+												"type": "Expression"
+											}
+										}
+									}
+								]
+							}
+						},
+						{
+							"name": "SP_Audit_Start",
+							"type": "SqlServerStoredProcedure",
+							"dependsOn": [],
+							"policy": {
+								"timeout": "0.12:00:00",
+								"retry": 0,
+								"retryIntervalInSeconds": 30,
+								"secureOutput": false,
+								"secureInput": false
+							},
+							"userProperties": [],
+							"typeProperties": {
+								"storedProcedureName": "[dbo].[usp_log_pipeline_run]",
+								"storedProcedureParameters": {
+									"error_message": {
+										"value": null,
+										"type": "String"
+									},
+									"load_type": {
+										"value": {
+											"value": "@item().load_type",
+											"type": "Expression"
+										},
+										"type": "String"
+									},
+									"pipeline_name": {
+										"value": {
+											"value": "pl_retail_incremental_ingestion",
+											"type": "Expression"
+										},
+										"type": "String"
+									},
+									"pipeline_run_id": {
+										"value": {
+											"value": "@pipeline().RunId",
+											"type": "Expression"
+										},
+										"type": "String"
+									},
+									"rows_copied": {
+										"value": null,
+										"type": "Int32"
+									},
+									"rows_read": {
+										"value": null,
+										"type": "Int32"
+									},
+									"status": {
+										"value": {
+											"value": "STARTED",
+											"type": "Expression"
+										},
+										"type": "String"
+									},
+									"table_name": {
+										"value": {
+											"value": "@item().table_name",
+											"type": "Expression"
+										},
+										"type": "String"
+									},
+									"watermark_from": {
+										"value": null,
+										"type": "String"
+									},
+									"watermark_to": {
+										"value": null,
+										"type": "String"
+									}
+								}
+							},
+							"linkedServiceName": {
+								"referenceName": "AzureSqlDatabase1",
+								"type": "LinkedServiceReference"
+							}
+						}
+					]
+				}
+			}
+		],
+		"annotations": [],
+		"lastPublishTime": "2026-12-07T14:02:29Z"
+	},
+	"type": "Microsoft.DataFactory/factories/pipelines"
+}
